@@ -19,9 +19,12 @@
 //! `VideoDecoderConfig.description`. Annex-B puro não negocia e o decoder
 //! nunca produz frames.
 
-/// Tipo de NAL nos 5 bits baixos do header.
+/// Tipos de NAL nos 5 bits baixos do header.
+const NAL_TYPE_IDR: u8 = 5;
 const NAL_TYPE_SPS: u8 = 7;
 const NAL_TYPE_PPS: u8 = 8;
+const NAL_TYPE_AUD: u8 = 9;
+const NAL_TYPE_FILLER: u8 = 12;
 
 /// NALs de uma única imagem codificada, já sem os start codes.
 pub struct AccessUnit<'a> {
@@ -29,6 +32,10 @@ pub struct AccessUnit<'a> {
 }
 
 impl<'a> AccessUnit<'a> {
+    pub fn has_idr(&self) -> bool {
+        self.find(NAL_TYPE_IDR).is_some()
+    }
+
     fn sps(&self) -> Option<&'a [u8]> {
         self.find(NAL_TYPE_SPS)
     }
@@ -84,13 +91,23 @@ pub fn parse_annexb(data: &[u8]) -> AccessUnit<'_> {
 
 /// Serializa o access unit em AVCC: cada NAL vira `[u32 BE len][NAL]`.
 ///
+/// Descarta NALs de delimitador (`AUD`, tipo 9) e preenchimento (`Filler`, tipo 12)
+/// para manter máxima compatibilidade com WebCodecs (WebView2/Chromium e WebKitGTK)
+/// e economizar bytes.
+///
 /// Devolve só a amostra. O AVCC só é decodificável junto do `avcC`, que sai de
 /// [`avcc_config`].
 pub fn to_avcc(au: &AccessUnit<'_>) -> Vec<u8> {
-    let capacity = au.nals.iter().map(|nal| nal.len() + 4).sum();
+    let useful = |nal: &&[u8]| !matches!(nal[0] & 0x1f, NAL_TYPE_AUD | NAL_TYPE_FILLER);
+    let capacity = au
+        .nals
+        .iter()
+        .filter(|nal| useful(nal))
+        .map(|nal| nal.len() + 4)
+        .sum();
     let mut out = Vec::with_capacity(capacity);
 
-    for nal in &au.nals {
+    for nal in au.nals.iter().filter(|nal| useful(nal)) {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
@@ -110,7 +127,11 @@ pub fn avcc_config(au: &AccessUnit<'_>) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut out = Vec::with_capacity(11 + sps.len() + pps.len());
+    let profile_idc = sps[1];
+    let needs_high_ext = matches!(profile_idc, 100 | 110 | 122 | 244);
+    let extra_len = if needs_high_ext { 4 } else { 0 };
+
+    let mut out = Vec::with_capacity(11 + sps.len() + pps.len() + extra_len);
     out.push(1); // configurationVersion
     out.extend_from_slice(&sps[1..4]); // profile, compatibilidade e level
     out.push(0xFF); // reserved + lengthSizeMinusOne = 3 (4 bytes por NAL)
@@ -120,6 +141,14 @@ pub fn avcc_config(au: &AccessUnit<'_>) -> Option<Vec<u8>> {
     out.push(1); // numOfPictureParameterSets
     out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     out.extend_from_slice(pps);
+
+    // ISO/IEC 14496-15 exige 4 bytes extras para perfis High (4:2:0, 8-bit).
+    if needs_high_ext {
+        out.push(0xFC | 1); // reserved + chroma_format = 1 (4:2:0)
+        out.push(0xF8); // reserved + bit_depth_luma_minus8 = 0
+        out.push(0xF8); // reserved + bit_depth_chroma_minus8 = 0
+        out.push(0x00); // numOfSequenceParameterSetExt = 0
+    }
 
     Some(out)
 }
@@ -131,8 +160,11 @@ mod tests {
     const SPS: &[u8] = &[
         0x67, 0x42, 0xc0, 0x1f, 0x8c, 0x68, 0x05, 0x00, 0x5b, 0xa0, 0x1e, 0x11, 0x08, 0xd4,
     ];
+    const SPS_HIGH: &[u8] = &[0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27];
     const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
     const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x21];
+    const AUD: &[u8] = &[0x09, 0x10];
+    const FILLER: &[u8] = &[0x0c, 0xff, 0xff, 0x80];
 
     fn annexb() -> Vec<u8> {
         let mut out = Vec::new();
@@ -148,6 +180,7 @@ mod tests {
         let data = annexb();
         let au = parse_annexb(&data);
         assert_eq!(au.nals.as_slice(), &[SPS, PPS, IDR]);
+        assert!(au.has_idr());
     }
 
     #[test]
@@ -159,6 +192,18 @@ mod tests {
             expected.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             expected.extend_from_slice(nal);
         }
+        assert_eq!(to_avcc(&au), expected);
+    }
+
+    #[test]
+    fn filtra_aud_e_filler_no_avcc() {
+        let mut data = Vec::new();
+        for nal in [AUD, SPS, PPS, IDR, FILLER] {
+            data.extend_from_slice(&[0, 0, 0, 1]);
+            data.extend_from_slice(nal);
+        }
+        let au = parse_annexb(&data);
+        let expected = to_avcc(&parse_annexb(&annexb()));
         assert_eq!(to_avcc(&au), expected);
     }
 
@@ -191,6 +236,18 @@ mod tests {
                 0x80,
             ]
         );
+    }
+
+    #[test]
+    fn monta_avcc_record_high_profile_com_extensao() {
+        let mut data = Vec::new();
+        for nal in [SPS_HIGH, PPS, IDR] {
+            data.extend_from_slice(&[0, 0, 0, 1]);
+            data.extend_from_slice(nal);
+        }
+        let cfg = avcc_config(&parse_annexb(&data)).unwrap();
+        assert_eq!(&cfg[1..4], &[0x64, 0x00, 0x28]);
+        assert_eq!(&cfg[cfg.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
     }
 
     #[test]

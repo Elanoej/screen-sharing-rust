@@ -1,4 +1,5 @@
 mod bitstream;
+mod capture;
 mod commands;
 mod conversions;
 mod encoder;
@@ -8,7 +9,7 @@ mod streaming;
 
 use std::sync::Mutex;
 
-use commands::{available_monitors, start_share, stop_share};
+use commands::{available_encoders, available_monitors, request_keyframe, start_share, stop_share};
 use streaming::Recording;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -25,7 +26,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             available_monitors,
+            available_encoders,
             start_share,
+            request_keyframe,
             stop_share
         ])
         .run(tauri::generate_context!())

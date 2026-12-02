@@ -14,6 +14,7 @@ use crate::bitstream::{self, AccessUnit};
 const KIND_DELTA: u8 = 0;
 const KIND_KEY: u8 = 1;
 const KIND_CONFIG: u8 = 2;
+const KIND_STATS: u8 = 3;
 
 /// Uma mensagem pronta para o consumidor.
 pub enum Packet {
@@ -23,6 +24,8 @@ pub enum Packet {
     Key(Vec<u8>),
     /// Access unit em AVCC de um frame delta.
     Delta(Vec<u8>),
+    /// Telemetria JSON (1 Hz) para o HUD de preview local.
+    Stats(Vec<u8>),
 }
 
 impl Packet {
@@ -32,6 +35,7 @@ impl Packet {
             Packet::Config(data) => (KIND_CONFIG, data),
             Packet::Key(data) => (KIND_KEY, data),
             Packet::Delta(data) => (KIND_DELTA, data),
+            Packet::Stats(data) => (KIND_STATS, data),
         };
 
         let mut out = Vec::with_capacity(data.len() + 1);
@@ -59,9 +63,10 @@ impl Packager {
             return Vec::new();
         }
 
+        let effective_key = is_key || au.has_idr();
         let mut packets = Vec::with_capacity(2);
 
-        if is_key {
+        if effective_key {
             if let Some(config) = bitstream::avcc_config(au) {
                 if self.last_config.as_deref() != Some(config.as_slice()) {
                     self.last_config = Some(config.clone());
@@ -70,7 +75,7 @@ impl Packager {
             }
         }
 
-        packets.push(if is_key {
+        packets.push(if effective_key {
             Packet::Key(avcc)
         } else {
             Packet::Delta(avcc)
@@ -111,6 +116,7 @@ mod tests {
                 Packet::Config(_) => KIND_CONFIG,
                 Packet::Key(_) => KIND_KEY,
                 Packet::Delta(_) => KIND_DELTA,
+                Packet::Stats(_) => KIND_STATS,
             })
             .collect()
     }
@@ -121,6 +127,16 @@ mod tests {
         let au = bitstream::parse_annexb(&data);
 
         let packets = Packager::new().push(&au, true);
+
+        assert_eq!(kinds(&packets), [KIND_CONFIG, KIND_KEY]);
+    }
+
+    #[test]
+    fn detecta_idr_mesmo_sem_flag_is_key() {
+        let data = annexb(&[SPS, PPS, IDR]);
+        let au = bitstream::parse_annexb(&data);
+
+        let packets = Packager::new().push(&au, false);
 
         assert_eq!(kinds(&packets), [KIND_CONFIG, KIND_KEY]);
     }
@@ -173,5 +189,11 @@ mod tests {
 
         assert_eq!(payload[0], KIND_DELTA);
         assert_eq!(&payload[1..], bitstream::to_avcc(&au));
+    }
+
+    #[test]
+    fn stats_usa_kind_3() {
+        let payload = Packet::Stats(b"{}".to_vec()).into_payload();
+        assert_eq!(payload, b"\x03{}");
     }
 }
