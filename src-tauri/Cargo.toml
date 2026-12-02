@@ -29,6 +29,23 @@ fast_image_resize = {version = "6.2.0", features = ["rayon"] }
 yuv = "0.8.20"
 ffmpeg-next = "6.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "pipewire", "screencast"] }
+libc = "0.2"
+pipewire = "0.10"
+pollster = "1.0"
+xcb = { version = "1.7", features = ["randr", "shm"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
+
 # Dependências otimizadas em dev: sem isso a conversão RGBA->YUV leva ~271 ms.
 [profile.dev.package."*"]
 opt-level = 3

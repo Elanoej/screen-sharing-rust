@@ -1,45 +1,68 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { ScreenShareView } from "./ScreenShareView";
+import { ScreenShareView, type Quality } from "./ScreenShareView";
 
 type Monitor = { id: string; label: string };
-type Quality = "720p30" | "720p60" | "1080p60";
 
 const QUALITIES: { value: Quality; label: string }[] = [
-  { value: "720p30", label: "720p · 30 fps" },
-  { value: "720p60", label: "720p · 60 fps" },
-  { value: "1080p60", label: "1080p · 60 fps" },
+  { value: "720p30", label: "720p · 30 fps (2,5 Mbps)" },
+  { value: "720p60", label: "720p · 60 fps (5,0 Mbps)" },
+  { value: "1080p30", label: "1080p · 30 fps (5,6 Mbps)" },
+  { value: "1080p60", label: "1080p · 60 fps (9,0 Mbps)" },
 ];
 
 const getAvailableMonitors = () => invoke<Monitor[]>("available_monitors");
 
 export default function ShareScreen() {
   const [availableMonitors, setAvailableMonitors] = useState<Monitor[]>([]);
+  const [monitorError, setMonitorError] = useState<string | null>(null);
 
   const [monitorId, setMonitorId] = useState("");
-  const [quality, setQuality] = useState<Quality>("720p60");
+  const [quality, setQuality] = useState<Quality>("1080p60");
 
   // null = não está transmitindo
-  const [activeMonitorId, setActiveMonitorId] = useState<number | null>(null);
+  const [activeSession, setActiveSession] = useState<{
+    monitorId: number;
+    quality: Quality;
+  } | null>(null);
 
-  useEffect(() => {
+  const loadMonitors = useCallback(() => {
+    setMonitorError(null);
     getAvailableMonitors()
       .then((list) => {
         setAvailableMonitors(list);
-        setMonitorId(list[0]?.id ?? "");
+        setMonitorId((prev) =>
+          list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? ""),
+        );
       })
-      .catch(console.error);
+      .catch((err) => {
+        console.error(err);
+        setMonitorError(String(err));
+      });
   }, []);
+
+  useEffect(() => {
+    loadMonitors();
+  }, [loadMonitors]);
 
   function handleStart() {
     if (!monitorId) return;
-    setActiveMonitorId(Number(monitorId));
+    setActiveSession({ monitorId: Number(monitorId), quality });
   }
 
   return (
     <main className="flex min-h-screen w-full flex-col gap-3.5 bg-zinc-50 p-5 text-zinc-900">
-      <h1 className="m-0 text-base font-semibold">Compartilhar tela</h1>
+      <div className="flex items-center justify-between">
+        <h1 className="m-0 text-base font-semibold">Compartilhar tela</h1>
+        <button
+          type="button"
+          onClick={loadMonitors}
+          className="rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100"
+        >
+          Atualizar monitores
+        </button>
+      </div>
 
       <label htmlFor="monitor" className="text-xs font-semibold text-zinc-500">
         Monitor
@@ -56,6 +79,12 @@ export default function ShareScreen() {
           </option>
         ))}
       </select>
+
+      {monitorError && (
+        <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+          Erro ao listar monitores: {monitorError}
+        </p>
+      )}
 
       <fieldset className="m-0 border-0 p-0">
         <legend className="text-xs font-semibold text-zinc-500">
@@ -88,15 +117,20 @@ export default function ShareScreen() {
         ▶ Iniciar
       </button>
 
-      {activeMonitorId !== null && (
+      {activeSession !== null && (
         <div className="fixed inset-0 z-50 flex flex-col bg-black">
-          <ScreenShareView monitorId={activeMonitorId} />
+          <ScreenShareView
+            monitorId={activeSession.monitorId}
+            quality={activeSession.quality}
+          />
 
           <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-3 rounded-full bg-zinc-900/80 px-3 py-2 backdrop-blur">
-            <span className="text-xs text-zinc-300">Compartilhando…</span>
+            <span className="text-xs text-zinc-300">
+              Compartilhando ({activeSession.quality})…
+            </span>
             <button
               type="button"
-              onClick={() => setActiveMonitorId(null)}
+              onClick={() => setActiveSession(null)}
               className="rounded-full bg-red-600 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-red-700"
             >
               ■ Parar

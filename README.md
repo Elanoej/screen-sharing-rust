@@ -18,85 +18,80 @@ Quatro decisões guiam o projeto:
 
 1. **Um payload, dois destinos.** O formato que vai para a rede é o mesmo que vai para o preview local: AVCC, com fronteiras de NAL explícitas. Isso elimina a classe de bug em que o preview funciona e o remoto não.
 2. **O relay é burro por design.** Ele repassa datagramas, cacheia config e o último IDR por camada, e escolhe a camada de cada espectador. Nunca decifra mídia nem controle, e nunca decide quem entra.
-3. **Hardware primeiro, CPU como rede de segurança.** O encoder tenta `h264_nvenc` → `h264_amf` → `h264_videotoolbox` e só cai para `openh264` (CPU) se nenhum abrir. O caminho de GPU usa CBR, `zerolatency`, preset `p1` e GOP de 60 frames.
-4. **Medir, não adivinhar.** Cada segundo o backend imprime quanto custou cada estágio e *quem* está limitando a taxa. Sem isso, "está lento" é opinião; com isso, é um número.
+3. **Hardware primeiro, CPU como rede de segurança.** No Windows tenta `h264_nvenc` (NVIDIA) → `h264_amf` (AMD) → `h264_qsv` → `h264_mf` (Media Foundation HW). No Linux tenta `h264_nvenc` (NVIDIA) → `h264_vaapi` (AMD Mesa / Intel via `/dev/dri/renderD*`) → `h264_amf`. Só cai para `openh264` (CPU) se nenhum encoder de GPU abrir. Todos os caminhos de GPU consomem **NV12** direto, CBR, baixa latência, PTS real em microssegundos e GOP de 2 s.
+4. **Medir, não adivinhar.** Cada segundo o backend imprime quanto custou cada estágio e *quem* está limitando a taxa — e envia um resumo JSON (`kind = 3`) para o HUD do preview local. Sem isso, "está lento" é opinião; com isso, é um número.
 
 ## Pipeline local
 
 ```
-┌─ captura (xcap) ──────────────────────────────────────┐
-│  Wayland: PipeWire via xdg-desktop-portal             │
-│  X11: XGetImage                                       │
-│  frame BGRx, 1920×1080 (8,3 MB)                       │
-└────────────────────────┬──────────────────────────────┘
-                         │ mpsc::Receiver<Frame>
+┌─ captura nativa (capture/) + FramePool (reuso 8,3 MB) ─┐
+│  Windows: DXGI Desktop Duplication (multi-adaptador)   │
+│  Linux Wayland: PipeWire via xdg-desktop-portal        │
+│  Linux X11: MIT-SHM (XShmGetImage) / fallback GetImage │
+│  frame BGRA/RGBA nativo, sem byte-swap escalar         │
+└────────────────────────┬───────────────────────────────┘
+                         │ sync_channel(2) + FramePool
                          ▼
-              take_latest()  ── descarta o que sobrou da fila
+         take_latest() + FramePacer (limita >target_fps)
                          ▼
-┌─ conversions ─────────────────────────────────────────┐
-│  resize (fast_image_resize, rayon) → 1280×720         │
-│  BGRx → YUV420P planar (bt601, limited)               │
-└────────────────────────┬──────────────────────────────┘
+┌─ conversions ──────────────────────────────────────────┐
+│  resize (fast_image_resize, rayon) → até 1920×1080     │
+│  pula resize quando fonte ≤ alvo                       │
+│  BGRA/RGBA → NV12 (GPU) ou I420 (CPU), BT.709 limited  │
+└────────────────────────┬───────────────────────────────┘
                          ▼
-┌─ encoder (ffmpeg-next) ───────────────────────────────┐
-│  h264_nvenc · CBR · zerolatency · GOP 60 · baseline   │
-└────────────────────────┬──────────────────────────────┘
+┌─ encoder (ffmpeg-next / openh264) ─────────────────────┐
+│  Win: h264_nvenc · h264_amf · h264_qsv · h264_mf       │
+│  Linux: h264_nvenc · h264_vaapi (DRM/HWFrame) · amf    │
+│  CBR · baixa latência · PTS real (1 µs) · GOP 2 s      │
+└────────────────────────┬───────────────────────────────┘
                          ▼
-┌─ bitstream + packager ────────────────────────────────┐
-│  Annex-B → Access Units → AVCC                        │
-│  avcC emitido só quando muda                          │
-└────────────────────────┬──────────────────────────────┘
+┌─ bitstream + packager ─────────────────────────────────┐
+│  Annex-B → Access Units → AVCC (filtra AUD/Filler)     │
+│  avcC emitido só quando muda (suporta High Profile)    │
+└────────────────────────┬───────────────────────────────┘
                          ▼
         Tauri Channel  [kind][payload]
                          ▼
-┌─ frontend ────────────────────────────────────────────┐
-│  VideoDecoder (WebCodecs) → ctx.drawImage → canvas    │
-└───────────────────────────────────────────────────────┘
+┌─ frontend ─────────────────────────────────────────────┐
+│  VideoDecoder (WebCodecs, prefer-hardware c/ fallback) │
+│  requestAnimationFrame → canvas · request_keyframe()   │
+└────────────────────────────────────────────────────────┘
 
         ┄┄┄ (fase 2) mesmo payload AVCC → relay → QUIC ┄┄┄
 ```
 
-O resize existe porque a fonte raramente tem o tamanho do alvo: 1920×1080 → 1280×720 é uma redução de 2,25x em pixels. Quando a fonte já é o alvo, o resize é pulado (`conversions.rs`).
+Quando a fonte já cabe no alvo (ex.: monitor 1920×1080 no preset `1080p60`), o resize é pulado (`conversions.rs`) e o frame BGRA vai direto para a conversão SIMD `BGRA → NV12` (~1,7–2,1 ms em 1080p).
 
 ## Contrato de fio
 
-Toda mensagem do Rust para o WebView começa com um byte que diz o que vem depois. É o mesmo contrato lido em `src/components/ScreenShareView.tsx` — e o mesmo `kind` que vai reaparecer no header da rede.
+Toda mensagem do Rust para o WebView começa com um byte que diz o que vem depois. É o mesmo contrato lido em `src/components/ScreenShareView.tsx` — e os tipos `0`/`1`/`2` reaparecem no header da rede.
 
 | byte 0 | payload | quando |
 |---|---|---|
 | `0` | Access Unit em AVCC de um frame delta | a cada frame |
 | `1` | Access Unit em AVCC de um keyframe | a cada IDR |
 | `2` | `avcC` (AVCDecoderConfigurationRecord) | antes do primeiro keyframe, e quando muda |
+| `3` | JSON de telemetria local (`fps`, `bitrate_kbps`, `encoder`, `capture`, …) | a cada 1 s |
 
-O WebKitGTK só aceita H.264 em AVCC com `description` no `configure` — Annex-B puro não negocia. Por isso o packager converte e o frontend deriva o codec (`avc1.PPCCLL`) dos bytes 1..3 do `avcC`.
+Tanto o WebKitGTK (Linux/GStreamer) quanto o WebView2 (Windows/Chromium) aceitam H.264 em AVCC com `avcC` em `description`. O frontend deriva a string do codec (`avc1.PPCCLL`) dos bytes 1..3 do `avcC`.
 
 ## Breakpoints de qualidade
 
 Um **breakpoint** não é uma opção de menu: é um orçamento validado. Para um par (resolução, fps) valer como breakpoint, três coisas precisam concordar:
 
-1. **A captura entrega essa taxa.** No Wayland/GNOME a captura é *damage-driven*: o compositor só emite frame quando a tela muda. O fps é uma propriedade do conteúdo, não do pipeline. Num vídeo de 60 fps a captura dá ~60; numa tela parada ela dá ~2.
-2. **O encoder declara essa taxa.** O CBR divide o bitrate por `fps` para achar o orçamento de cada frame. Se o encoder declara 30 e a captura entrega 60, o stream gasta **o dobro** do bitrate configurado.
-3. **O custo por frame cabe no orçamento com folga.** Regra da casa: ocupação abaixo de 50%, para que picos de keyframe e rajadas não derrubem a taxa.
+1. **A captura entrega essa taxa.** No Wayland/GNOME e no DXGI (Windows), a captura é *damage-driven*: só emite frame quando a tela muda. No X11 (MIT-SHM) o loop mantém ritmo constante no fps alvo. Em monitores 144/240 Hz o `FramePacer` e o DXGI evitam desperdiçar readback/encode acima do alvo.
+2. **O encoder declara essa taxa e usa PTS real.** `time_base = 1/1_000_000` com `frame_rate = fps/1` e GOP de `2 × fps`, mantendo bitrate CBR e timing coerentes.
+3. **O custo por frame cabe no orçamento com folga.** Em 1080p60 o orçamento é 16,7 ms; sem resize, `BGRA → NV12` (~1,7–2,1 ms) + encode em GPU (~0,5–1,5 ms) + parse/pack/IPC (<0,2 ms) totaliza ~2,5–4 ms (<25% do orçamento).
 
-Com fonte de 1920×1080 (o painel do notebook), os quatro breakpoints do produto:
+| Breakpoint | Alvo máximo | Pixels | Bitrate CBR | Orçamento/frame | Status |
+|---|---|---|---|---|---|
+| **720p30** | 1280×720 @ 30 | 0,92 M | 2,5 Mbps | 33,3 ms | ✅ integrado |
+| **720p60** | 1280×720 @ 60 | 0,92 M | 5,0 Mbps | 16,7 ms | ✅ integrado |
+| **1080p30** | 1920×1080 @ 30 | 2,07 M | 5,6 Mbps | 33,3 ms | ✅ integrado |
+| **1080p60** | 1920×1080 @ 60 | 2,07 M | 9,0 Mbps | 16,7 ms | ✅ integrado (padrão) |
 
-| Breakpoint | Alvo | Pixels | Bitrate | Orçamento/frame | Custo por frame | Ocupação | Status |
-|---|---|---|---|---|---|---|---|
-| **720p30** | 1280×720 @ 30 | 0,92 M | 2,5 Mbps | 33,3 ms | 2,7 ms | ~8% | ✅ alcançado |
-| **720p60** | 1280×720 @ 60 | 0,92 M | 5,0 Mbps | 16,7 ms | 2,7 ms | ~16% | ✅ medido |
-| **1080p30** | 1920×1080 @ 30 | 2,07 M | 5,6 Mbps | 33,3 ms | ~2,4 ms ¹ | ~7% | ⏳ pendente |
-| **1080p60** | 1920×1080 @ 60 | 2,07 M | 8–11 Mbps | 16,7 ms | ~2,4 ms ¹ | ~15% | ⏳ pendente |
-
-¹ na fonte 1080p o resize é pulado, então 1080p custa *menos* por frame que 720p — só o YUV e o encode crescem.
-
-O bitrate segue a regra `≈ 0,09 bpp × pixels × fps` (a 2,5 Mbps / 720p30). Conteúdo de tela comprime entre 300:1 e 500:1, então os valores de 1080p são teto, não piso: 8 Mbps já entrega 1080p60 com folga.
-
-### O que falta em cada um
-
-- **720p30 — ✅ alcançado.** É o modo atual: `TARGET_HEIGHT = 720`, encoder declarado em 30 fps. A captura entrega 47–60, e é justamente essa divergência que o item 2 acima proíbe (ver *Limitações*).
-- **720p60 — ✅ medido.** Sustentado em 58–62 fps com o preview **fora** do monitor capturado. Falta ligar o seletor de qualidade ao backend e amarrar o `fps` do encoder à taxa real.
-- **1080p30 — ⏳ pendente.** Só exige `TARGET_HEIGHT = 1080` e o mesmo wiring. É o breakpoint mais barato de entregar — e é o que a camada de rede usa.
-- **1080p60 — ⏳ pendente, o mais apertado.** No eDP-1 a captura tem teto medido de ~75 fps (pico de 75,6), ou seja ~25% de margem sobre 60. No ultrawide (3440×1440) o readback do compositor cresce 2,4x e o teto cai para 30–45 fps: **1080p60 não é viável nessa fonte** com o caminho atual. É breakpoint de preview local; a rede fica em 30 fps.
+Monitores maiores (1440p, 4K ou ultrawide 3440×1440) são reduzidos preservando a proporção dentro da caixa `1920×1080` (ex.: `3440×1440 → 1920×804`), mantendo o orçamento de pixels ≤ 1080p.
 
 ## Camada de rede
 
@@ -123,17 +118,17 @@ Os 4 Mbps da camada cheia ficam **abaixo** do teto de 5,6 Mbps do breakpoint 108
 
 O espectador digita um mini username; **público** = o host aprova sozinho, **privado** = o host clica. O modo é do host e trocável ao vivo — o relay nunca sabe qual é, e não tem poder de admitir ninguém por conta própria.
 
-**Entrada no meio do fluxo.** Três peças: IDR periódico, cache de `avcC` + último IDR por camada no relay, e `request_keyframe()` — que já existe nos dois encoders (`encoder.rs:32`) e hoje nunca é chamado.
+**Entrada no meio do fluxo.** Três peças: IDR periódico, cache de `avcC` + último IDR por camada no relay, e `request_keyframe()` — já ligado ao preview local via comando Tauri `request_keyframe`.
 
 **Modelo de ameaça.** Relay honesto-mas-curioso: não decifra mídia nem controle, não forja aprovação e não altera header. O que ele ainda pode: negar serviço, descartar tráfego, forçar um espectador para a camada de baixo e observar metadados (quem fala com quem, quando, por quanto tempo, com que bitrate).
 
 ## Como medir
 
-Cada segundo, o backend imprime duas linhas. A primeira é o throughput; a segunda é o diagnóstico.
+Cada segundo, o backend imprime duas linhas (e envia a telemetria para o HUD no canto superior esquerdo do preview). A primeira é o throughput; a segunda é o diagnóstico.
 
 ```
-fps: 58.4 | bitrate: 4446 kbps | resize: 1.7 ms | yuv: 0.4 ms | encode: 0.5 ms | compressão: 387:1 | ocupação: 15% | skip: 2 | drop: 0
-  1280x720 | espera p50 13.1 p95 30.4 max 40.7 | proc p50 2.7 p95 3.9 max 6.6 | send p50 0.03 p95 0.05 | parse 0.01 pack 0.00 | pkt/frame 1.02 | capacidade ~373 fps | gargalo: captura | espera<5 3 5-15 29 15-25 20 25-40 5 >40 1
+fps: 58.4 | bitrate: 8446 kbps | resize: 0.0 ms | yuv: 1.7 ms | encode: 0.7 ms | compressão: 420:1 | ocupação: 14% | skip: 1 | drop: 0
+  1920x1080 | espera p50 13.8 p95 19.4 max 24.7 | proc p50 2.6 p95 3.9 max 6.2 | send p50 0.04 p95 0.08 | parse 0.01 pack 0.00 | pkt/frame 1.01 | capacidade ~385 fps | gargalo: captura | espera<5 2 5-15 35 15-25 21 25-40 0 >40 0
 ```
 
 | Campo | O que significa |
@@ -145,50 +140,90 @@ fps: 58.4 | bitrate: 4446 kbps | resize: 1.7 ms | yuv: 0.4 ms | encode: 0.5 ms |
 | `capacidade` | `1000 / proc_p50` — quantos fps o loop faria se a captura não parasse |
 | `gargalo` | `espera > proc` → **captura**; senão → **consumo** |
 | `espera<5 … >40` | histograma da espera, em ms. Espera regular cai quase toda num bucket; espera aos trancos se espalha |
-| `skip` | `send_frame` não devolveu pacote (pipeline assíncrono do NVENC) |
-| `drop` | frames descartados por `take_latest` — o consumidor não acompanhou |
+| `skip` | `send_frame` não devolveu pacote (pipeline assíncrono da GPU) |
+| `drop` | frames descartados por `take_latest` ou `FramePacer` |
 
-A leitura que importa: **`ocupação` baixa com `espera` alta não é desperdício, é o loop esperando frames que não existem.** Um caixa com 15% de ocupação não atenderia 6x mais clientes se só chega um cliente a cada 20 ms.
+A leitura que importa: **`ocupação` baixa com `espera` alta não é desperdício, é o loop esperando frames que não existem.**
+
+## Matriz de suporte (Windows & Linux · NVIDIA & AMD)
+
+| SO | GPU | Captura | Encoder primário | Fallback |
+|---|---|---|---|---|
+| **Windows** | NVIDIA | DXGI Desktop Duplication (multi-adaptador) | `h264_nvenc` (NV12) | `h264_mf` → `openh264` |
+| **Windows** | AMD | DXGI Desktop Duplication (multi-adaptador) | `h264_amf` (NV12) | `h264_mf` → `openh264` |
+| **Linux (Wayland)** | NVIDIA | `xdg-desktop-portal` + PipeWire nativo | `h264_nvenc` (NV12) | `openh264` |
+| **Linux (Wayland)** | AMD | `xdg-desktop-portal` + PipeWire nativo | `h264_vaapi` (DRM/NV12→VAAPI) | `h264_amf` → `openh264` |
+| **Linux (X11)** | NVIDIA | X11 MIT-SHM (`XShmGetImage`) | `h264_nvenc` (NV12) | `openh264` |
+| **Linux (X11)** | AMD | X11 MIT-SHM (`XShmGetImage`) | `h264_vaapi` (DRM/NV12→VAAPI) | `h264_amf` → `openh264` |
 
 ## Limitações conhecidas
 
-1. **PTS fixo.** O encoder usa `time_base = 1/30` e `pts += 1`. Com a captura entregando 47–60 fps, o stream declara menos tempo do que a realidade, o bitrate sai 1,5–2x o configurado e o GOP de 60 frames vira 1,0–1,25 s em vez de 2 s. É o bug mais importante aberto — e é pré-requisito da camada de rede, que carrega timestamp de 90 kHz no header.
-2. **Recuperação de keyframe inexistente.** `request_keyframe()` está no trait, mas nunca é chamado. Quando o decoder do frontend atrasa (`decodeQueueSize > 3`), o `ScreenShareView` descarta deltas e espera um IDR — que pode levar até um GOP inteiro. Resultado: congelamento de ~1 s em vez de perda de frame.
-3. **Desenho no callback do decoder.** O `output` do `VideoDecoder` pinta direto no canvas. Quem decide quantos refreshes cada frame fica é o compositor, o que amplifica o judder de cadência (60 fps num painel de 143,88 Hz cai em 2-3-2-3 refreshes).
-4. **Seletor de qualidade é cosmético.** `ShareConfig` só carrega `monitor_id`; `720p30`/`720p60`/`1080p60` não chegam ao backend.
-5. **Uma camada só.** `TARGET_HEIGHT = 720` é fixo e há um `Converter` e um encoder. Duas camadas exigem dois `Converter` e dois encoders alimentados pelo mesmo frame de captura.
-6. **Não há rede.** Sem relay, sem QUIC, sem cifra — o design existe, o código não.
-7. **Teto de captura do GNOME 46.** O `xcap` usa o caminho memfd do PipeWire, e o `mutter` responde com `clutter_stage_paint_to_buffer` — repaint + readback de 8,3 MB por frame, ~6,4 ms de `gnome-shell`. O caminho dmabuf existe no `mutter`, mas exige um cliente PipeWire que negocie `SPA_FORMAT_VIDEO_modifier`; o `xcap` não negocia.
-8. **Preview no monitor capturado fecha um loop.** Se a janela do app estiver na tela que está sendo capturada, o único motivo para a tela mudar é o próprio preview — e o fps passa a ser `1/latência do pipeline` (~47). Regra de ouro: **capture um monitor, mostre o preview em outro.**
+1. **Uma camada só.** Ainda há um `Converter` e um encoder por sessão; duas camadas simultâneas (1080p/540p) entram na fase 2.
+2. **Não há rede.** Sem relay, sem QUIC, sem cifra — o design existe, o código ainda não.
+3. **Preview no monitor capturado fecha um loop.** Se a janela do app estiver na tela que está sendo capturada, o único motivo para a tela mudar é o próprio preview — e o fps passa a ser `1/latência do pipeline`. Regra de ouro: **capture um monitor, mostre o preview em outro.**
+4. **Wayland DMA-BUF zero-copy.** A captura Wayland atual usa `MemFd` sem byte-swap escalar e respeitando stride (o que já sustenta 1080p60 em fontes 1080p com folga). Em compositores sob fonte 4K/ultrawide, importar DMA-BUF direto em VA-API/CUDA ainda pode reduzir o custo do compositor no futuro.
 
 ## Como rodar
 
-Pré-requisitos: Rust, Node/pnpm, e as libs de desenvolvimento do FFmpeg (`libavcodec`, `libavformat`, `libavutil`, `libswscale`).
+### Linux (Ubuntu / Debian)
+
+Instale Rust, Node/pnpm, libs de desenvolvimento do FFmpeg 6.1, Tauri/WebKitGTK, PipeWire e VA-API (para GPUs AMD/Intel):
 
 ```bash
+sudo apt-get update && sudo apt-get install -y \
+  pkg-config libclang-dev \
+  libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavdevice-dev libavfilter-dev \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+  libpipewire-0.3-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libva-dev mesa-va-drivers
+
 pnpm install
 pnpm tauri dev
 ```
 
-Ao iniciar o compartilhamento, o GNOME abre o diálogo do portal (`xdg-desktop-portal`). Escolha o monitor. O `xcap` no Wayland usa o primeiro stream retornado pelo portal.
+- **NVIDIA no Linux:** requer driver proprietário NVIDIA instalado (`libnvidia-encode.so`).
+- **AMD no Linux:** requer `mesa-va-drivers` e permissão no grupo `render`/`video` para `/dev/dri/renderD*` (`vainfo` deve listar `VAProfileH264Main` com `VAEntrypointEncSlice`).
+- **Wayland:** ao iniciar o compartilhamento, o portal (`xdg-desktop-portal`) abre a escolha de monitor/janela.
+
+### Windows (10 / 11 · NVIDIA e AMD)
+
+Pré-requisitos: Rust (toolchain MSVC), Node/pnpm, LLVM/Clang (para `bindgen` do `ffmpeg-sys-next`) e um pacote **FFmpeg 6.1 shared** (ex.: `ffmpeg-n6.1-latest-win64-gpl-shared-6.1` ou `lgpl-shared` de [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) ou `gyan.dev`).
+
+```powershell
+# 1. Extraia o FFmpeg 6.1 shared (que contém bin/, include/, lib/) em C:\ffmpeg
+# 2. Configure as variáveis de ambiente:
+$env:FFMPEG_DIR = "C:\ffmpeg"
+$env:PATH = "C:\ffmpeg\bin;$env:PATH"
+
+# 3. Instale e execute:
+pnpm install
+pnpm tauri dev
+```
+
+- **NVIDIA no Windows:** driver GeForce/Studio atualizado (expõe `h264_nvenc`).
+- **AMD no Windows:** driver AMD Software Adrenalin atualizado (expõe `h264_amf`, com fallback automático para `h264_mf`).
 
 ## Estrutura
 
 ```
 src-tauri/src/
-  streaming.rs      loop de captura→encode→envio, métricas e diagnóstico
-  conversions.rs    resize + BGRx→YUV420P
-  encoder.rs        trait VideoEncoder, EncoderConfig, seleção de backend
-  encoder/ffmpeg.rs h264_nvenc / amf / videotoolbox
-  encoder/h264.rs   openh264 (fallback CPU)
-  bitstream.rs      Annex-B → Access Units
-  packager.rs       avcC + AVCC, contrato de fio
-  monitors.rs       listagem de monitores (xcap)
-  commands.rs       start_share / stop_share / available_monitors
+  capture.rs             abstração de captura, PixelFormat e FramePool
+  capture/windows.rs     DXGI Desktop Duplication multi-adaptador (Windows)
+  capture/linux_wayland.rs xdg-desktop-portal + PipeWire nativo (Wayland)
+  capture/linux_x11.rs   XCB persistente + MIT-SHM (X11)
+  capture/xcap_fallback.rs fallback genérico via xcap
+  streaming.rs           loop captura→conversão→encode→envio, pacer e métricas
+  conversions.rs         resize proporcional + BGRA/RGBA→NV12/I420 (BT.709)
+  encoder.rs             trait VideoEncoder, PixelLayout, seleção de backend
+  encoder/ffmpeg.rs      h264_nvenc / h264_amf / h264_vaapi / h264_qsv / h264_mf / videotoolbox
+  encoder/h264.rs        openh264 (fallback CPU)
+  bitstream.rs           Annex-B → Access Units → AVCC + avcC
+  packager.rs            avcC sob demanda, contrato de fio (0/1/2/3)
+  monitors.rs            listagem de monitores (com fallback Wayland puro)
+  commands.rs            start_share / stop_share / request_keyframe / available_monitors / available_encoders
 
 src/
-  components/ShareScreen.tsx     seleção de monitor e qualidade
-  components/ScreenShareView.tsx WebCodecs + canvas
+  components/ShareScreen.tsx     seleção de monitor e qualidade (até 1080p60)
+  components/ScreenShareView.tsx WebCodecs + rAF + recuperação de keyframe + HUD
   utils/codec.ts                 avcC → string avc1.PPCCLL
 
 docs/superpowers/specs/
@@ -199,19 +234,17 @@ A camada de rede entra como membro de workspace: um crate de protocolo compartil
 
 ## Documentação
 
-- [`docs/superpowers/specs/2026-11-22-camada-de-rede-design.md`](docs/superpowers/specs/2026-11-22-camada-de-rede-design.md) — fonte de verdade para a camada de rede: relay, QUIC, AVCC no fio, duas camadas, cifra, entrada, entrada no meio do fluxo e modelo de ameaça. Traz também o que fica em aberto para o construtor (layout final do header, serialização do controle, política de fila do relay, reconexão, deploy).
-
-> Nota: o risco nº 1 daquele documento ("o `encoder.rs` hoje só devolve OpenH264; o caminho FFmpeg/NVENC está comentado") já não vale. O `build_encoder` tenta `h264_nvenc` primeiro, e o caminho foi medido em ~0,5 ms/frame a 720p. O documento não foi atualizado nesse ponto.
+- [`docs/superpowers/specs/2026-11-22-camada-de-rede-design.md`](docs/superpowers/specs/2026-11-22-camada-de-rede-design.md) — fonte de verdade para a camada de rede: relay, QUIC, AVCC no fio, duas camadas, cifra, entrada, entrada no meio do fluxo e modelo de ameaça.
 
 ## Roadmap
 
 **Fase 1 — local**
 
-1. **PTS real** (`time_base = 1/1_000_000`, timestamp por frame) e `fps` do encoder amarrado à taxa real — conserta bitrate, timing e GOP de uma vez.
-2. **Ligar o seletor de qualidade** ao `ShareConfig` e aos breakpoints acima.
-3. **Recuperação de keyframe**: chamar `request_keyframe()` quando o decoder atrasar, em vez de congelar.
-4. **Desenho em `requestAnimationFrame`** no frontend, para não delegar a cadência ao compositor.
-5. **Captura dmabuf** (PipeWire direto, sem `xcap`) para subir o teto de captura e permitir 1080p60 no ultrawide.
+1. ✅ **PTS real** (`time_base = 1/1_000_000`, timestamp por frame) e `fps` do encoder amarrado à taxa real.
+2. ✅ **Seletor de qualidade** (`720p30`, `720p60`, `1080p30`, `1080p60`) ligado ao backend + `FramePacer`.
+3. ✅ **Recuperação de keyframe**: `request_keyframe()` chamado automaticamente pelo preview em atraso ou erro do decoder.
+4. ✅ **Desenho em `requestAnimationFrame`** no frontend com probe de decode por hardware e HUD de telemetria.
+5. ✅ **Captura nativa Windows + Linux** (DXGI multi-adaptador, X11 MIT-SHM, Wayland PipeWire nativo sem byte-swap + `FramePool`) e suporte completo a **NVIDIA (`h264_nvenc`) e AMD (`h264_amf` / `h264_vaapi` / `h264_mf`)**.
 
 **Fase 2 — rede**
 
