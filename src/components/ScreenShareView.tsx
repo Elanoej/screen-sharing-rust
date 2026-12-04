@@ -2,14 +2,19 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { codecFromAvcC } from "../utils/codec";
 
-type Props = { monitorId: number };
+export type Quality = "720p30" | "720p60" | "1080p30" | "1080p60";
+
+type Props = {
+  monitorId: number | null;
+  quality: Quality;
+};
 
 // Primeiro byte de cada mensagem vinda do Rust (ver src-tauri/src/streaming.rs):
 // 0 = delta, 1 = keyframe, 2 = config (avcC).
 const KIND_KEY = 1;
 const KIND_CONFIG = 2;
 
-export const ScreenShareView = ({ monitorId }: Props) => {
+export const ScreenShareView = ({ monitorId, quality }: Props) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hasFrame, setHasFrame] = useState(false);
 
@@ -100,7 +105,7 @@ export const ScreenShareView = ({ monitorId }: Props) => {
 
     // precisa ficar fora do onmessage: o canal só recebe depois que o Rust começa a enviar
     invoke("start_share", {
-      config: { monitor_id: monitorId },
+      config: { monitor_id: monitorId, quality },
       onChunk: channel,
     }).catch((e) => console.error("[share] start_share falhou:", e));
 
@@ -111,7 +116,7 @@ export const ScreenShareView = ({ monitorId }: Props) => {
       );
       if (decoder.state !== "closed") decoder.close();
     };
-  }, [monitorId]);
+  }, [monitorId, quality]);
 
   return (
     <div className="relative flex min-h-0 flex-1 items-center justify-center">

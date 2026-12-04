@@ -17,9 +17,37 @@ use crate::{
     packager::{Packager, Packet},
 };
 
+/// Presets de qualidade (resolução máxima, fps alvo, bitrate CBR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Default)]
+pub enum QualityPreset {
+    #[serde(rename = "720p30")]
+    P720F30,
+    #[serde(rename = "720p60")]
+    P720F60,
+    #[serde(rename = "1080p30")]
+    P1080F30,
+    #[default]
+    #[serde(rename = "1080p60")]
+    P1080F60,
+}
+
+impl QualityPreset {
+    pub fn params(self) -> (u32, u32, u32, u32) {
+        // (max_width, max_height, target_fps, bitrate_bps)
+        match self {
+            QualityPreset::P720F30 => (1280, 720, 30, 2_500_000),
+            QualityPreset::P720F60 => (1280, 720, 60, 5_000_000),
+            QualityPreset::P1080F30 => (1920, 1080, 30, 5_600_000),
+            QualityPreset::P1080F60 => (1920, 1080, 60, 9_000_000),
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct ShareConfig {
-    monitor_id: u32,
+    pub monitor_id: Option<u32>,
+    #[serde(default)]
+    pub quality: QualityPreset,
 }
 
 pub struct Recording {
@@ -32,21 +60,22 @@ pub fn start_recording(
     config: ShareConfig,
     on_chunk: Channel<InvokeResponseBody>,
 ) -> Result<Recording, String> {
+    let (max_w, max_h, target_fps, bitrate) = config.quality.params();
     let monitor = monitors::get_monitor_by_id(config.monitor_id)?;
     let (recorder, rx) = monitor.video_recorder().map_err(|e| e.to_string())?;
 
     let encoder = encoder::build_encoder(&EncoderConfig {
         width: 0,
         height: 0,
-        fps: 30,
-        bitrate: 2_500_000,
+        fps: target_fps,
+        bitrate,
     })?;
     recorder.start().map_err(|e| e.to_string())?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let flag = stop_flag.clone();
 
-    let consumer = thread::spawn(move || encode_loop(rx, encoder, on_chunk, flag));
+    let consumer = thread::spawn(move || encode_loop(rx, encoder, on_chunk, flag, (max_w, max_h)));
 
     Ok(Recording {
         recorder,
@@ -70,6 +99,7 @@ fn encode_loop(
     mut encoder: Box<dyn VideoEncoder>,
     on_chunk: Channel<InvokeResponseBody>,
     stop_flag: Arc<AtomicBool>,
+    max_size: (u32, u32),
 ) {
     println!("Encoder: {}", encoder.name());
 
@@ -95,7 +125,7 @@ fn encode_loop(
         stats.add_dropped(dropped);
 
         let src = (frame.width, frame.height);
-        let target = conversions::encode_size(src.0, src.1);
+        let target = conversions::encode_size(src.0, src.1, max_size.0, max_size.1);
         let raw_len = target.0 as usize * target.1 as usize * 4;
         stats.set_size(target);
 

@@ -6,6 +6,24 @@ use crate::monitors::{self, MonitorInfo};
 use crate::streaming::{self, Recording, ShareConfig};
 
 #[tauri::command]
+pub fn is_wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let is_wayland_type = std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false);
+        has_wayland || is_wayland_type
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
 pub fn available_monitors() -> Result<Vec<MonitorInfo>, String> {
     monitors::list_monitors()
 }

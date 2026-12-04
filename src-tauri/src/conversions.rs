@@ -12,17 +12,25 @@ use yuv::{
     rgba_to_yuv420,
 };
 
-const TARGET_HEIGHT: u32 = 720;
-
-pub fn encode_size(w: u32, h: u32) -> (u32, u32) {
-    if h <= TARGET_HEIGHT {
-        return (w, h);
+/// Calcula o tamanho de encode preservando a proporção dentro do limite
+/// `(max_w, max_h)`, sem fazer upscale e garantindo dimensões pares (>= 16).
+pub fn encode_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (16, 16);
     }
 
-    let th = TARGET_HEIGHT;
-    let tw = ((w as f32 * th as f32 / h as f32) / 16.0).round() as u32 * 16;
+    let (tw, th) = if w <= max_w && h <= max_h {
+        (w, h)
+    } else {
+        let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+        let scaled_w = (w as f64 * scale).round() as u32;
+        let scaled_h = (h as f64 * scale).round() as u32;
+        (scaled_w, scaled_h)
+    };
 
-    (tw.max(16), th)
+    let even_w = (tw & !1).max(16);
+    let even_h = (th & !1).max(16);
+    (even_w, even_h)
 }
 
 pub struct Timings {
